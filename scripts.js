@@ -224,10 +224,10 @@ function importTemplates(e) {
 
             populateTemplateDropdown();
             setStatus('設定匯入成功，已更新版型、排序清單與基金資料庫。', 'success');
-            els.templateFileInput.value = '';
         } catch (err) {
             setStatus(`匯入失敗：格式錯誤（${esc(err.message)}）`, 'error');
         }
+        els.templateFileInput.value = '';
     };
     reader.readAsText(file);
 }
@@ -425,6 +425,7 @@ function handleTemplateChange() {
     const key = els.templateSelect.value;
     state.currentTemplate = key;
     const tmpl = TEMPLATE_CONFIG[key];
+    resetMappings();
 
     if (key !== 'custom' && tmpl) {
         els.dataRangeInput.value = tmpl.range;
@@ -545,6 +546,7 @@ function loadHeadersAndMapping() {
 
         // 重複名稱偵測與重新命名 (Fix for duplicate merged headers)
         const usedNames = new Set();
+        const excludeKeywords = TEMPLATE_CONFIG[state.currentTemplate]?.excludeKeywords || [];
         state.columnMappings = headers.map((h, i) => {
             const excelCol = XLSX.utils.encode_col(range.s.c + i);
             let baseName = h || `(空白 ${excelCol})`;
@@ -557,7 +559,8 @@ function loadHeadersAndMapping() {
             usedNames.add(uniqueName);
 
             const isNumericColumn = numericRatio(i) >= 0.5;
-            const role = (i === 0) ? 'key' : (!h || !isNumericColumn ? 'ignore' : 'value');
+            const excluded = excludeKeywords.some(k => h.includes(k));
+            const role = (i === 0) ? 'key' : (!h || !isNumericColumn || excluded ? 'ignore' : 'value');
             return {
                 excelCol,
                 autoHeader: h || `(空白 ${excelCol})`,
@@ -709,7 +712,7 @@ async function processData() {
             let processed = [];
             if (state.isTransposed) {
                 const valid = rawData.filter(r => r.some(c => c != null));
-                state.columnMappings.forEach(map => {
+                state.columnMappings.filter(m => m.include).forEach(map => {
                     const cIdx = XLSX.utils.decode_col(map.excelCol) - range.s.c;
                     const rowData = { [keyName]: map.customName, '主管別': fundInfo?.['主管別'] || '-', '業別': fundInfo?.['業別'] || '-' };
                     valid.forEach(r => {
