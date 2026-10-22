@@ -151,4 +151,17 @@ ok('全形括號與空白不影響比對', () => {
     assert.strictEqual(L.findFundDetails(index, '不存在的基金'), null);
 });
 
+console.log('\n=== F. 彙總後的品管 ===');
+ok('找出數值帶小數的檔案（單位不一致的線索），略過非加總欄', () => {
+    const files = [
+        { fileName: '作01.xlsx', data: [{ 項目: '收入', 金額: 1200, 比率: 0.5 }] },
+        { fileName: '作07.xlsx', data: [{ 項目: '收入', 金額: 6044406.602 }, { 項目: '支出', 金額: 273465.649 }] },
+        { fileName: '作21.xlsx', data: [{ 項目: '收入', 金額: -11404820.097 }] },
+    ];
+    const r = L.findDecimalFiles(files, ['項目', '比率']);
+    assert.deepStrictEqual(r.map(x => [x.fileName, x.count]), [['作07.xlsx', 2], ['作21.xlsx', 1]]);
+    assert.strictEqual(r[0].sample, 6044406.602);
+    assert.deepStrictEqual(L.findDecimalFiles([{ fileName: 'a', data: [{ 金額: 1e15 }] }], []), []);
+});
+
 console.log(`\n${passed} passed`);

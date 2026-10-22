@@ -264,10 +264,33 @@
         return null;
     }
 
+    // --- 彙總後的品管 -----------------------------------------------------
+
+    /**
+     * 找出數值帶小數的檔案。加總欄多半是整數金額，某個檔出現小數，
+     * 常見原因是單位不一致（千元與元混用）或填報錯誤，合計也會跟著出現小數。
+     * rows 裡除了 skipKeys 以外的數字欄都檢查；回傳 [{ fileName, count, sample }]。
+     */
+    function findDecimalFiles(files, skipKeys) {
+        const skip = new Set(skipKeys || []);
+        const result = [];
+        (files || []).forEach((f) => {
+            let count = 0, sample = null;
+            (f.data || []).forEach((row) => Object.keys(row).forEach((k) => {
+                const v = row[k];
+                if (skip.has(k) || typeof v !== 'number' || !Number.isFinite(v)) return;
+                if (Math.abs(v - Math.round(v)) > 1e-9) { count++; if (sample === null) sample = v; }
+            }));
+            if (count) result.push({ fileName: f.fileName, count, sample });
+        });
+        return result;
+    }
+
     return {
         toNumber, toNumberOrZero, isNumericCell, normalizeNumberString,
         parseRef, detectRangeInSheet, voteBestRange, SPARSE_COL_THRESHOLD, DEFAULT_SCAN_ROWS,
         escapeHtml, toCsv, safeFileName,
         normalizeName, buildFundIndex, findFundDetails,
+        findDecimalFiles,
     };
 });

@@ -771,6 +771,9 @@ async function processData() {
         renderOutput();
         const warningParts = [];
         if (excluded.length) warningParts.push(`${excluded.length} 個檔案沒有可讀取的工作表，已忽略：${esc(excluded.join('、'))}`);
+        const decimalFiles = Lib.findDecimalFiles(state.allFileData, [keyName, '主管別', '業別']);
+        if (decimalFiles.length) warningParts.push(`${decimalFiles.length} 個檔案的數字帶小數，合計也會出現小數；常見原因是單位不一致（千元與元混用），請用「檔案查詢」確認：`
+            + esc(decimalFiles.map(d => `${d.fileName}（${d.count} 格，例如 ${d.sample.toLocaleString()}）`).join('、')));
         if (emptyResults.length) warningParts.push(`${emptyResults.length} 個檔案在指定範圍內沒有任何資料列（請確認版面或範圍是否相同）：${esc(emptyResults.join('、'))}`);
         document.getElementById('validation-warnings').innerHTML = warningParts.length
             ? warningParts.map(t => `<div class="alert alert-warning">${t}</div>`).join('')
