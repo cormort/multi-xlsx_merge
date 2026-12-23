@@ -26,10 +26,13 @@
         // 全形數字與全形符號 → 半形
         s = s.replace(FULLWIDTH_DIGITS, (d) => String.fromCharCode(d.charCodeAt(0) - 0xFEE0));
         s = s.replace(/[\uFF0D\u2212\u2013\u2014\uFE63]/g, '-'); // － − – — ﹣ → -
+        s = s.replace(/\uFF0E/g, '.');                           // ．→ .
         s = s.replace(/[\uFF08]/g, '(').replace(/[\uFF09]/g, ')');
         s = s.replace(/[\uFF0C\u3001]/g, ',');                    // ，、 → ,
         s = s.replace(/[\s\u00A0]/g, '');                         // 空白與不斷行空白
-        s = s.replace(/(?:NT\$|US\$|\$|元|千元|百萬元)/gi, '');    // 常見單位後綴
+        s = s.replace(/(?:NT\$|US\$|\$)/gi, '');
+        // 只移除「元」。「千元／百萬元」會改變數量級，留著讓 toNumber 判為無法解析並提出警告。
+        s = s.replace(/([\d)])元/g, '$1');
         // 千分位：只移除「後面剛好三位數字」的逗號，避免把 1,5 這種小數逗號吃掉
         let prev;
         do { prev = s; s = s.replace(/(\d),(?=\d{3}(?:\D|$))/g, '$1'); } while (s !== prev);
@@ -52,7 +55,7 @@
         if (s === '') return null;
         let negative = false;
         if (/^\(.*\)$/.test(s)) { negative = true; s = s.slice(1, -1); }
-        if (s.startsWith('-')) { negative = true; s = s.slice(1); }
+        if (/^[-▲△]/.test(s)) { negative = true; s = s.slice(1); }
         else if (s.startsWith('+')) s = s.slice(1);
         if (s === '' || !/^\d*\.?\d+$/.test(s)) return null;   // 百分比、文字、日期一律不吃
         const n = Number(s);
@@ -66,6 +69,12 @@
         return n == null ? 0 : n;
     }
 
+    /** 有內容卻無法轉成數字（空白與「-」這類代表零的符號不算）；加總時要提醒使用者。 */
+    function isUnparsedCell(value) {
+        if (value == null || toNumber(value) != null) return false;
+        return !/^-*$/.test(normalizeNumberString(value));
+    }
+
     /** 是否為「看起來像數字」的儲存格（範圍偵測用，寬鬆判定）。 */
     function isNumericCell(value) {
         return toNumber(value) != null;
@@ -75,7 +84,6 @@
 
     // 欄位填充率低於此值視為雜訊欄。實測：真實資料欄 >=55%，雜訊欄 <1%。
     const SPARSE_COL_THRESHOLD = 0.1;
-    const DEFAULT_SCAN_ROWS = 2000;
 
     /** 解析 "A1:ZZ999" 這種位址（不依賴 XLSX.utils，方便測試）。 */
     function parseRef(ref) {
@@ -89,19 +97,31 @@
         return { s, e };
     }
 
+    /** 最後一個有值儲存格的列號（0 起算）。 */
+    function lastFilledRow(sheet, fallback) {
+        let last = -1;
+        for (const addr in sheet) {
+            if (!/^[A-Z]+\d+$/.test(addr)) continue;
+            const v = sheet[addr] && sheet[addr].v;
+            if (v == null || v === '') continue;
+            const r = Number(addr.replace(/^[A-Z]+/, '')) - 1;
+            if (r > last) last = r;
+        }
+        return last === -1 ? fallback : Math.min(last, fallback);
+    }
+
     /**
      * 偵測單一工作表的資料範圍，回傳 { range, headerRows } 或 null。
      *
      * utils 由外部注入（瀏覽器傳 XLSX.utils，測試傳假物件），因此此函式可在 Node 測。
-     * scanRows 限制掃描列數：舊版對整張工作表做 sheet_to_json，遇到上萬列的工作表
-     * 會在多檔批次中拖垮瀏覽器；範圍偵測只需要前段資料。
+     * 掃描到最後一個有值的儲存格為止，不設列數上限（設上限會讓長表格被默默截斷）；
+     * !ref 常因格式設定延伸到上萬列空白，所以先收斂到實際有值的列。
      */
-    function detectRangeInSheet(sheet, utils, options) {
+    function detectRangeInSheet(sheet, utils) {
         if (!sheet || !sheet['!ref']) return null;
         const full = parseRef(sheet['!ref']);
         if (!full) return null;
-        const maxScanRows = (options && options.scanRows) || DEFAULT_SCAN_ROWS;
-        const scanEndRow = Math.min(full.e.r, full.s.r + maxScanRows);
+        const scanEndRow = lastFilledRow(sheet, full.e.r);
 
         const parsed = utils.sheet_to_json(sheet, {
             header: 1, defval: null, blankrows: true,
@@ -194,10 +214,10 @@
      * 逐檔偵測後取多數決。本工具的用途是彙整「大量相同版面」的檔案，
      * 個別檔案旁邊的暫存欄位／手算欄不應影響整批的範圍。
      */
-    function voteBestRange(sheets, utils, options) {
+    function voteBestRange(sheets, utils) {
         const votes = new Map();
         sheets.forEach((sheet, i) => {
-            const result = detectRangeInSheet(sheet, utils, options);
+            const result = detectRangeInSheet(sheet, utils);
             const key = result ? `${result.range}|${result.headerRows}` : '';
             if (!votes.has(key)) votes.set(key, []);
             votes.get(key).push(i);
@@ -264,6 +284,68 @@
         return null;
     }
 
+    // --- 同名科目 ---------------------------------------------------------
+
+    /** 每個項目所屬的「某某之部」（餘絀撥補表的「其他轉入數」在賸餘、短絀兩部各有一列）。 */
+    function sectionsOf(names) {
+        let current = '';
+        return names.map((n) => {
+            if (/之\s*部$/.test(n)) { current = n; return ''; }
+            return current;
+        });
+    }
+
+    /** 找出在任一檔案中跨「部」重複的項目名稱。 */
+    function findAmbiguousNames(nameLists) {
+        const result = new Set();
+        nameLists.forEach((names) => {
+            const seen = new Map();
+            const sections = sectionsOf(names);
+            names.forEach((n, i) => {
+                if (seen.has(n) && seen.get(n) !== sections[i]) result.add(n);
+                else seen.set(n, sections[i]);
+            });
+        });
+        return result;
+    }
+
+    /** 跨部重複的名稱加註所屬的部，例如「其他轉入數（短絀之部）」。 */
+    function labelItems(names, ambiguous) {
+        const sections = sectionsOf(names);
+        return names.map((n, i) => (ambiguous.has(n) && sections[i] ? `${n}（${sections[i]}）` : n));
+    }
+
+    function findDuplicates(names) {
+        return [...new Set(names.filter((n, i) => names.indexOf(n) !== i))];
+    }
+
+    // --- 設定檔驗證 -------------------------------------------------------
+
+    /** 驗證匯入的設定檔；回傳錯誤訊息，沒問題則回傳 null。 */
+    function validateSettings(data) {
+        const isObj = (v) => v != null && typeof v === 'object' && !Array.isArray(v);
+        const isStrings = (v) => Array.isArray(v) && v.every((x) => typeof x === 'string');
+        if (!isObj(data)) return '內容不是設定物件';
+        for (const section of ['templateConfig', 'orderLists', 'fundDetails']) {
+            if (data[section] !== undefined && !isObj(data[section])) return `${section} 必須是物件`;
+        }
+        for (const [key, t] of Object.entries(data.templateConfig || {})) {
+            if (!isObj(t)) return `版型「${key}」必須是物件`;
+            if (typeof t.range !== 'string' || !parseRef(t.range)) return `版型「${key}」的 range 不是有效範圍`;
+            if (!Number.isInteger(t.headerRows) || t.headerRows < 1) return `版型「${key}」的 headerRows 必須是 1 以上的整數`;
+            if (t.sourceMode !== undefined && !['filename', 'cell'].includes(t.sourceMode)) return `版型「${key}」的 sourceMode 無效`;
+            if (t.sourceCell !== undefined && (typeof t.sourceCell !== 'string' || !parseRef(t.sourceCell))) return `版型「${key}」的 sourceCell 不是有效儲存格`;
+            if (t.excludeKeywords !== undefined && !isStrings(t.excludeKeywords)) return `版型「${key}」的 excludeKeywords 必須是文字陣列`;
+        }
+        for (const [key, list] of Object.entries(data.orderLists || {})) {
+            if (!isStrings(list)) return `排序清單「${key}」必須是文字陣列`;
+        }
+        for (const [key, info] of Object.entries(data.fundDetails || {})) {
+            if (!isObj(info)) return `基金「${key}」的對照必須是物件`;
+        }
+        return null;
+    }
+
     // --- 彙總後的品管 -----------------------------------------------------
 
     /**
@@ -287,10 +369,11 @@
     }
 
     return {
-        toNumber, toNumberOrZero, isNumericCell, normalizeNumberString,
-        parseRef, detectRangeInSheet, voteBestRange, SPARSE_COL_THRESHOLD, DEFAULT_SCAN_ROWS,
+        toNumber, toNumberOrZero, isUnparsedCell, isNumericCell, normalizeNumberString,
+        parseRef, detectRangeInSheet, voteBestRange, SPARSE_COL_THRESHOLD,
         escapeHtml, toCsv, safeFileName,
         normalizeName, buildFundIndex, findFundDetails,
+        findAmbiguousNames, labelItems, findDuplicates, validateSettings,
         findDecimalFiles,
     };
 });

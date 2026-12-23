@@ -164,4 +164,42 @@ ok('找出數值帶小數的檔案（單位不一致的線索），略過非加�
     assert.deepStrictEqual(L.findDecimalFiles([{ fileName: 'a', data: [{ 金額: 1e15 }] }], []), []);
 });
 
+console.log('\n=== G. v16.3 回歸 ===');
+ok('▲△ 負數、全形小數點；千元／百萬元不猜測換算', () => {
+    assert.strictEqual(L.toNumber('▲1,234'), -1234);
+    assert.strictEqual(L.toNumber('△500'), -500);
+    assert.strictEqual(L.toNumber('１２．５'), 12.5);
+    assert.strictEqual(L.toNumber('5百萬元'), null);
+    assert.strictEqual(L.toNumber('1,234千元'), null);
+});
+ok('無法解析的內容要能辨識，空白與橫線不算', () => {
+    for (const v of ['待補', '5百萬元', '55%', '#REF!']) assert.strictEqual(L.isUnparsedCell(v), true, v);
+    for (const v of [null, '', ' ', '-', '－', '--', 0, '▲1']) assert.strictEqual(L.isUnparsedCell(v), false, String(v));
+});
+ok('超過 2000 列的表格不會被截斷', () => {
+    const rows = [['項目', '本年', '上年']];
+    for (let i = 0; i < 3000; i++) rows.push([`項${i}`, 1, 1]);
+    assert.strictEqual(detect(rows, 'A1:C3001').range, 'A1:C3001');
+    // 真實 sheet_to_json 會依 range 截斷，另外確認傳入的掃描範圍
+    let asked;
+    const spy = { ...XLSX_UTILS, sheet_to_json: (sh, o) => { asked = o.range.e.r; return rows; } };
+    L.detectRangeInSheet({ '!ref': 'A1:C1048576', A1: { v: '項目' }, C3001: { v: 1 } }, spy);
+    assert.strictEqual(asked, 3000);
+});
+ok('同名科目依「部」分開；同部重複維持同名', () => {
+    const names = ['賸餘之部', '其他轉入數', '短絀之部', '其他轉入數'];
+    const amb = L.findAmbiguousNames([names, ['賸餘之部', '其他轉入數']]);
+    assert.deepStrictEqual(L.labelItems(names, amb), ['賸餘之部', '其他轉入數（賸餘之部）', '短絀之部', '其他轉入數（短絀之部）']);
+    assert.strictEqual(L.findAmbiguousNames([['甲', '甲']]).size, 0);
+    assert.deepStrictEqual(L.findDuplicates(['甲', '乙', '甲', '甲']), ['甲']);
+});
+ok('設定檔驗證：擋下惡意 range 與錯誤型別', () => {
+    const t = { name: 'x', range: 'A1:C5', headerRows: 1 };
+    assert.strictEqual(L.validateSettings({ templateConfig: { t }, orderLists: { a: ['x'] }, fundDetails: { f: {} } }), null);
+    assert.ok(L.validateSettings({ templateConfig: { t: { ...t, range: '<img src=x onerror=alert(1)>' } } }));
+    assert.ok(L.validateSettings({ templateConfig: { t: null } }));
+    assert.ok(L.validateSettings({ orderLists: { a: 'x' } }));
+    assert.ok(L.validateSettings([]));
+});
+
 console.log(`\n${passed} passed`);
