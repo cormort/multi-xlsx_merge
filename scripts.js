@@ -51,7 +51,7 @@ let TEMPLATE_CONFIG = {
     },
     'op_cash': {
         name: '作業基金 - 現金流量表',
-        range: 'A4:E49', headerRows: 2, keyName: '科目', sortType: 'op_cash',
+        range: 'A4:E49', headerRows: 2, keyName: '科目',   // 無排序清單：依檔案原始列序
         sourceMode: 'cell', sourceCell: 'A1', excludeKeywords: ['小計']
     },
     'op_surplus': {
@@ -79,6 +79,7 @@ const state = {
     transposeKeyIndex: null,
     exportKeyName: null,
     exportValueColumns: [],
+    metaColumns: ['主管別', '業別'],   // 與使用者欄位同名時會改名，見 processData
     currentTemplate: 'custom',
     busy: false,
 };
@@ -112,6 +113,7 @@ const els = {
     importTemplateBtn: document.getElementById('import-template-btn'),
     templateFileInput: document.getElementById('template-file-input'),
     status: document.getElementById('status-area'),
+    showTotal: document.getElementById('show-total'),
 };
 
 const esc = Lib.escapeHtml;
@@ -126,6 +128,10 @@ function setStatus(message, type) {
 const clearStatus = () => setStatus('');
 
 function init() {
+    if (typeof XLSX === 'undefined') {
+        setStatus('Excel 解析函式庫（SheetJS）載入失敗，請檢查網路連線後重新整理。', 'error');
+        return;
+    }
     populateTemplateDropdown();
     setupEventListeners();
     updateStep(1);
@@ -155,15 +161,17 @@ function setupEventListeners() {
     // 單檔移除（事件委派，清單重繪後仍有效）
     els.fileListContainer.addEventListener('click', (e) => {
         const btn = e.target.closest('[data-remove-file]');
-        if (!btn) return;
+        if (!btn || state.busy) return;
         const id = Number(btn.dataset.removeFile);
         state.workbooks = state.workbooks.filter(w => w.id !== id);
         renderFileList();
+        hideReport();
         if (state.workbooks.length === 0) resetUI();
     });
 
     els.clearBtn.addEventListener('click', (e) => {
         e.stopPropagation();
+        if (state.busy) return;
         if (confirm('確定要清除所有已上傳的檔案嗎？')) {
             state.workbooks = [];
             els.fileInput.value = '';
@@ -177,6 +185,7 @@ function setupEventListeners() {
     els.processBtn.addEventListener('click', processData);
     els.itemDropdown.addEventListener('change', renderItemDetailView);
     els.fileDropdown.addEventListener('change', renderFileDetailView);
+    els.showTotal.addEventListener('change', renderSummary);
     [els.dataRangeInput, els.headerRowsInput].forEach(i => i.addEventListener('input', resetMappings));
     els.transposeBtn.addEventListener('click', transposeData);
     els.transposeKeySelect.addEventListener('change', applyTranspose);
@@ -218,11 +227,17 @@ function importTemplates(e) {
     reader.onload = (evt) => {
         try {
             const data = JSON.parse(evt.target.result);
+            const invalid = Lib.validateSettings(data);
+            if (invalid) throw new Error(invalid);
             if (data.templateConfig) TEMPLATE_CONFIG = { ...TEMPLATE_CONFIG, ...data.templateConfig };
             if (data.orderLists) ORDER_LISTS = { ...ORDER_LISTS, ...data.orderLists };
             if (data.fundDetails) fundDetailsMap = { ...fundDetailsMap, ...data.fundDetails };
 
             populateTemplateDropdown();
+            // 重建選單會跳回「自訂」，要還原選取並重新套用，畫面才會與實際版型一致
+            els.templateSelect.value = state.currentTemplate;
+            if (state.currentTemplate !== 'custom') handleTemplateChange();
+            hideReport();
             setStatus('設定匯入成功，已更新版型、排序清單與基金資料庫。', 'success');
         } catch (err) {
             setStatus(`匯入失敗：格式錯誤（${esc(err.message)}）`, 'error');
@@ -256,6 +271,13 @@ function resetUI() {
     updateStep(1);
 }
 
+/** 檔案或設定變動後，舊報告已不正確，隱藏以免被誤用或匯出。 */
+function hideReport() {
+    if (els.outputArea.style.display !== 'block') return;
+    els.outputArea.style.display = 'none';
+    updateStep(3);
+}
+
 function resetMappings() {
     document.getElementById('section-mapping').style.display = 'none';
     state.columnMappings = [];
@@ -268,13 +290,30 @@ function resetMappings() {
     els.outputArea.style.display = 'none';
 }
 
+/**
+ * 日期在 Excel 內部是序號（2024/1/1 = 45292），直接加總會多出四萬多；錯誤值（#REF!）則會被當成空白。
+ * 讀檔時就轉成文字，後續才會被視為非數字並提出警告。
+ */
+function normalizeSpecialCells(sheet) {
+    for (const addr in sheet) {
+        const cell = sheet[addr];
+        if (addr[0] === '!' || !cell) continue;
+        let text = null;
+        if (cell.t === 'e') text = cell.w || '#錯誤值';
+        else if (cell.t === 'n' && cell.z && XLSX.SSF.is_date(String(cell.z))) {
+            text = cell.w && Lib.toNumber(cell.w) == null ? cell.w : XLSX.SSF.format('yyyy/mm/dd', cell.v);
+        }
+        if (text !== null) sheet[addr] = { t: 's', v: text, w: text };
+    }
+}
+
 /** 讀取單一檔案；解析失敗時回傳 error 而不是讓整批失敗。 */
 function readFile(file) {
     return new Promise((resolve) => {
         const reader = new FileReader();
         reader.onload = (e) => {
             try {
-                const workbook = XLSX.read(e.target.result, { type: 'array' });
+                const workbook = XLSX.read(e.target.result, { type: 'array', cellNF: true });
                 const sheetName = workbook.SheetNames[0];
                 const sheet = sheetName ? workbook.Sheets[sheetName] : null;
                 // 檔名是 .xlsx 但內容不是（或只有一個空白儲存格）時，SheetJS 不一定會丟錯，
@@ -288,7 +327,8 @@ function readFile(file) {
                     resolve({ file, workbook: null, sheet: null, error: '看起來不是報表（工作表只有一個儲存格）' });
                     return;
                 }
-                resolve({ file, workbook, sheet, error: null });
+                normalizeSpecialCells(sheet);
+                resolve({ file, workbook, sheet, error: null, sheetName, sheetCount: workbook.SheetNames.length });
             } catch (err) {
                 resolve({ file, workbook: null, sheet: null, error: err.message || '解析失敗' });
             }
@@ -344,26 +384,28 @@ async function handleFiles(fileList) {
         renderFileList();
         els.fileInput.value = '';    // 允許重新選擇同一個檔案
 
-        if (state.workbooks.filter(w => w.workbook).length === 0) {
+        if (added.some(w => !w.error)) hideReport();
+        // 彙總後 workbook 會被釋放，因此以 error 判斷，而不是看 workbook 還在不在
+        if (state.workbooks.every(w => w.error)) {
             els.previewArea.innerHTML = '<div class="empty-state" style="color:#dc3545;">所有檔案都無法解析，請確認是否為有效的 Excel 檔。</div>';
             setStatus('所有檔案都無法解析。', 'error');
             return;
         }
 
         const first = state.workbooks.find(w => w.workbook);
-        generatePreview(first.sheet);
+        if (first) generatePreview(first.sheet);
+        else els.previewArea.innerHTML = '<div class="empty-state">檔案已彙總，重新讀取欄位時會自動載入</div>';
         document.getElementById('section-preview').style.display = 'block';
         els.clearBtn.style.display = 'inline-flex';
-        updateStep(2);
+        if (els.outputArea.style.display !== 'block') updateStep(2);
 
         const failed = state.workbooks.filter(w => w.error);
-        if (failed.length) {
-            setStatus(`${failed.length} 個檔案解析失敗（已略過）：${esc(failed.map(f => f.file.name).join('、'))}`, 'warning');
-        } else if (skipped.length) {
-            setStatus(`已載入 ${added.length} 個檔案，${skipped.length} 個重複檔案已略過。`, 'info');
-        } else {
-            setStatus(`已載入 ${added.length} 個檔案。`, 'success');
-        }
+        const multiSheet = added.filter(w => w.sheetCount > 1);
+        const notes = [`已載入 ${added.filter(w => !w.error).length} 個檔案。`];
+        if (failed.length) notes.push(`${failed.length} 個檔案解析失敗（已略過）：${esc(failed.map(f => f.file.name).join('、'))}`);
+        if (skipped.length) notes.push(`${skipped.length} 個同名同大小的檔案視為重複，已略過：${esc(skipped.join('、'))}`);
+        if (multiSheet.length) notes.push(`${multiSheet.length} 個檔案有多張工作表，只會讀取第一張：${esc(multiSheet.map(w => `${w.file.name}（${w.sheetName}）`).join('、'))}`);
+        setStatus(notes.join('<br>'), failed.length || multiSheet.length ? 'warning' : skipped.length ? 'info' : 'success');
         if (els.templateSelect.value !== 'custom') handleTemplateChange();
     } catch (err) {
         els.previewArea.innerHTML = `<div class="empty-state" style="color:#dc3545;">檔案解析失敗：${esc(err.message)}</div>`;
@@ -446,7 +488,8 @@ function handleTemplateChange() {
     }
 }
 
-function autoDetectBestRange() {
+async function autoDetectBestRange() {
+    if (state.busy || !await reloadForSetup()) return;
     const loaded = state.workbooks.filter(w => w.workbook);
     if (loaded.length === 0) { setStatus('請先上傳檔案。', 'warning'); return; }
     resetMappings();
@@ -475,7 +518,8 @@ function showDetectResult(message, type) {
     els.detectResult.innerHTML = `<div class="alert alert-${cls}">${message}</div>`;
 }
 
-function unmergeAndFill(data, sheet, range) {
+/** 展開合併儲存格。onlyCol 有值時只填該欄：資料區的數值若跟著複製，會被重複加總。 */
+function unmergeAndFill(data, sheet, range, onlyCol) {
     (sheet['!merges'] || []).forEach(merge => {
         if (merge.s.c > range.e.c || merge.e.c < range.s.c || merge.s.r > range.e.r || merge.e.r < range.s.r) return;
         const s = { r: Math.max(0, merge.s.r - range.s.r), c: Math.max(0, merge.s.c - range.s.c) };
@@ -483,7 +527,9 @@ function unmergeAndFill(data, sheet, range) {
         const val = data[s.r][s.c];
         for (let r = s.r; r <= Math.min(data.length - 1, merge.e.r - range.s.r); r++) {
             if (!data[r]) data[r] = [];
-            for (let c = s.c; c <= Math.min(range.e.c - range.s.c, merge.e.c - range.s.c); c++) data[r][c] = val;
+            for (let c = s.c; c <= Math.min(range.e.c - range.s.c, merge.e.c - range.s.c); c++) {
+                if (onlyCol === undefined || c === onlyCol) data[r][c] = val;
+            }
         }
     });
     return data;
@@ -502,16 +548,19 @@ function readRangeInputs() {
 }
 
 // 欄位讀取與防重複命名邏輯
-function loadHeadersAndMapping() {
+async function loadHeadersAndMapping() {
+    if (state.busy) return;
     if (state.workbooks.length === 0) return setStatus('請先上傳檔案。', 'warning');
     const inputs = readRangeInputs();
-    if (inputs.error) return setStatus(inputs.error, 'error');
+    if (inputs.error) return setStatus(esc(inputs.error), 'error');
+    if (!await reloadForSetup()) return;
 
     // 用「版面符合多數」的那個檔案讀標頭：舊版固定用第一個檔案，
     // 若第一個檔案的版面不同，欄位就會抓錯。
     const loaded = state.workbooks.filter(w => w.workbook);
     const vote = Lib.voteBestRange(loaded.map(w => w.sheet), XLSX.utils);
     const source = (vote && loaded[vote.winners[0]]) || loaded[0];
+    if (!source) return setStatus('沒有可讀取的檔案，請重新上傳。', 'error');
     const sheet = source.sheet;
 
     try {
@@ -527,15 +576,14 @@ function loadHeadersAndMapping() {
         );
 
         const dataRange = { s: { r: range.s.r + headerRows, c: range.s.c }, e: range.e };
-        let dataRows = XLSX.utils.sheet_to_json(sheet, { header: 1, range: dataRange, defval: null });
-        const filledData = unmergeAndFill(dataRows, sheet, dataRange);
-        state.originalData = { headers, data: filledData, range, headerRows, sheet };
+        const dataRows = XLSX.utils.sheet_to_json(sheet, { header: 1, range: dataRange, defval: null });
+        state.originalData = { headers, range };
 
         // 這一欄裡「有值的儲存格」中，有多少比例是數字？純文字欄（例如「說明」）
         // 預設改成忽略，避免它被當成加總欄而讓報表多一欄 0。使用者仍可自行改回。
         const numericRatio = (c) => {
             let filledCount = 0, numericCount = 0;
-            filledData.forEach((r) => {
+            dataRows.forEach((r) => {
                 const v = r ? r[c] : null;
                 if (v == null || String(v).trim() === '') return;
                 filledCount++;
@@ -654,6 +702,20 @@ function findFundDetails(name) {
 }
 
 /** 處理前確保已解析：處理完會釋放 workbook 以降低記憶體尖峰，需要時再讀一次。 */
+async function reloadForSetup() {
+    state.busy = true;
+    try {
+        await ensureWorkbooksLoaded();
+        clearStatus();
+        return true;
+    } catch (err) {
+        setStatus(`重新讀取失敗：${esc(err.message)}`, 'error');
+        return false;
+    } finally {
+        state.busy = false;
+    }
+}
+
 async function ensureWorkbooksLoaded() {
     const needReload = state.workbooks.filter(w => !w.workbook && !w.error);
     if (needReload.length === 0) return;
@@ -665,15 +727,25 @@ async function ensureWorkbooksLoaded() {
     }
 }
 
+/** 與既有欄名衝突時加註，避免互相覆蓋。 */
+function uniqueLabel(name, used) {
+    let label = name;
+    for (let i = 2; used.includes(label); i++) label = `${name}_${i}`;
+    return label;
+}
+
 async function processData() {
     const keyCol = state.columnMappings.find(c => c.role === 'key' && c.include);
     const valCols = state.columnMappings.filter(c => c.role === 'value' && c.include);
     if (!keyCol || valCols.length === 0) return setStatus('設定錯誤：需要一個分析欄位與至少一個加總欄位。', 'error');
 
     const inputs = readRangeInputs();
-    if (inputs.error) return setStatus(inputs.error, 'error');
+    if (inputs.error) return setStatus(esc(inputs.error), 'error');
 
-    const keyName = keyCol.customName || keyCol.autoHeader;
+    const colName = (c) => c.customName || c.autoHeader;
+    const usedCols = state.isTransposed ? state.columnMappings.filter(c => c.include) : [keyCol, ...valCols];
+    const dupNames = Lib.findDuplicates(usedCols.map(colName));
+    if (dupNames.length) return setStatus(`報表欄位名稱重複，請改成不同名稱：${esc(dupNames.join('、'))}`, 'error');
     const useCell = els.sourceNameMode.value === 'cell';
     const cellAddr = els.sourceNameCell.value.trim().toUpperCase();
     if (useCell && !Lib.parseRef(cellAddr)) return setStatus('來源名稱儲存格格式不正確（例如 B2）。', 'error');
@@ -690,9 +762,10 @@ async function processData() {
         state.allFileData = [];
         state.summaryData = new Map();
         state.orderedItemKeys = [];
-        const keySeen = new Set();
         const excluded = [];
         const emptyResults = [];
+        const unparsed = [];
+        const parsedFiles = [];
         const targets = state.workbooks.filter(w => w.workbook);
         const fundIndex = Lib.buildFundIndex(fundDetailsMap);
         setStatus(`正在彙總 ${targets.length} 個檔案…`);
@@ -707,35 +780,26 @@ async function processData() {
             const fundInfo = Lib.findFundDetails(fundIndex, sourceName);
 
             let rawData = XLSX.utils.sheet_to_json(sheet, { header: 1, range: dataRange, defval: null });
-            rawData = unmergeAndFill(rawData, sheet, dataRange);
+            const kIdx = state.isTransposed ? state.transposeKeyIndex : XLSX.utils.decode_col(keyCol.excelCol) - range.s.c;
+            rawData = unmergeAndFill(rawData, sheet, dataRange, kIdx);
 
-            let processed = [];
-            if (state.isTransposed) {
-                const valid = rawData.filter(r => r.some(c => c != null));
-                state.columnMappings.filter(m => m.include).forEach(map => {
-                    const cIdx = XLSX.utils.decode_col(map.excelCol) - range.s.c;
-                    const rowData = { [keyName]: map.customName, '主管別': fundInfo?.['主管別'] || '-', '業別': fundInfo?.['業別'] || '-' };
-                    valid.forEach(r => {
-                        const k = String(r[state.transposeKeyIndex] || '').replace(/\s+/g, '');
-                        if (k) rowData[k] = Lib.toNumberOrZero(r[cIdx]);
-                    });
-                    processed.push(rowData);
+            const numCols = state.isTransposed ? usedCols : valCols;
+            const items = [];
+            rawData.forEach((r, ri) => {
+                const raw = r && r[kIdx] != null ? String(r[kIdx]) : '';
+                const name = state.isTransposed ? raw.replace(/\s+/g, '') : raw.trim();
+                if (!name) return;
+                const nums = numCols.map(c => {
+                    const cIdx = XLSX.utils.decode_col(c.excelCol);
+                    const v = r[cIdx - range.s.c];
+                    if (Lib.isUnparsedCell(v)) unparsed.push(`${wb.file.name} ${XLSX.utils.encode_cell({ r: dataRange.s.r + ri, c: cIdx })}「${String(v).slice(0, 30)}」`);
+                    return Lib.toNumberOrZero(v);
                 });
-            } else {
-                const kIdx = XLSX.utils.decode_col(keyCol.excelCol) - range.s.c;
-                processed = rawData.map(r => {
-                    if (!r || !r[kIdx]) return null;
-                    const d = { [keyName]: String(r[kIdx]).trim(), '主管別': fundInfo?.['主管別'] || '-', '業別': fundInfo?.['業別'] || '-' };
-                    valCols.forEach(vc => {
-                        const vIdx = XLSX.utils.decode_col(vc.excelCol) - range.s.c;
-                        d[vc.customName] = Lib.toNumberOrZero(r[vIdx]);
-                    });
-                    return d;
-                }).filter(Boolean);
-            }
+                items.push({ name, nums });
+            });
 
-            if (processed.length === 0) emptyResults.push(wb.file.name);
-            state.allFileData.push({ fileName: wb.file.name, sourceName, fundInfo, data: processed });
+            if (items.length === 0) emptyResults.push(wb.file.name);
+            parsedFiles.push({ fileName: wb.file.name, sourceName, fundInfo, items });
             wb.workbook = null; wb.sheet = null;      // 釋放：彙總結果已在 allFileData
             if (fi % 5 === 4) {
                 setStatus(`正在彙總… ${fi + 1}/${targets.length}`);
@@ -743,35 +807,64 @@ async function processData() {
             }
         }
 
-        state.allFileData.forEach(f => f.data.forEach(r => {
-            const k = r[keyName];
-            if (!keySeen.has(k)) { keySeen.add(k); state.orderedItemKeys.push(k); }
+        // 同名科目：跨「部」者加註所屬的部分開列示；同一部內重複者相加並提醒。
+        const ambiguous = Lib.findAmbiguousNames(parsedFiles.map(f => f.items.map(i => i.name)));
+        const duplicated = new Set();
+        const orderSeen = new Set();
+        parsedFiles.forEach(f => {
+            const labels = Lib.labelItems(f.items.map(i => i.name), ambiguous);
+            f.items.forEach((item, i) => { item.label = labels[i]; orderSeen.add(labels[i]); });
+            Lib.findDuplicates(labels).forEach(l => duplicated.add(l));
+        });
+        const itemLabels = [...orderSeen];
 
-            const cols = state.isTransposed
-                ? Object.keys(r).filter(x => ![keyName, '主管別', '業別'].includes(x))
-                : valCols.map(c => c.customName);
-
-            const sum = state.summaryData.get(k) || { [keyName]: k, ...Object.fromEntries(cols.map(c => [c, 0])) };
-            cols.forEach(c => sum[c] = (sum[c] || 0) + (r[c] || 0));
-            state.summaryData.set(k, sum);
-        }));
-
-        const tmpl = TEMPLATE_CONFIG[state.currentTemplate];
-        if (tmpl?.sortType && ORDER_LISTS[tmpl.sortType]) {
-            const order = new Map(ORDER_LISTS[tmpl.sortType].map((k, i) => [k, i]));
-            state.orderedItemKeys.sort((a, b) => (order.get(a) ?? 999) - (order.get(b) ?? 999));
+        const sortList = ORDER_LISTS[TEMPLATE_CONFIG[state.currentTemplate]?.sortType];
+        if (sortList) {
+            const order = new Map(Lib.labelItems(sortList, ambiguous).map((k, i) => [k, i]));
+            itemLabels.sort((a, b) => (order.get(a) ?? 999) - (order.get(b) ?? 999));
         }
 
+        const cols = state.isTransposed ? itemLabels : valCols.map(colName);
+        state.exportValueColumns = cols;
+        state.orderedItemKeys = state.isTransposed ? usedCols.map(colName) : itemLabels;
+        const keyName = uniqueLabel(colName(keyCol), cols);
         state.exportKeyName = keyName;
-        const firstKey = state.orderedItemKeys[0];
-        state.exportValueColumns = state.isTransposed
-            ? Object.keys(state.summaryData.get(firstKey) || {}).filter(k => k !== keyName)
-            : valCols.map(c => c.customName);
+        state.metaColumns = ['主管別', '業別'].map(n => uniqueLabel(n, [keyName, ...cols]));
+
+        state.allFileData = parsedFiles.map(({ items, ...f }) => {
+            const newRow = (key) => ({
+                [keyName]: key,
+                [state.metaColumns[0]]: f.fundInfo?.['主管別'] || '-',
+                [state.metaColumns[1]]: f.fundInfo?.['業別'] || '-',
+                ...Object.fromEntries(cols.map(c => [c, 0])),
+            });
+            const data = state.isTransposed
+                ? state.orderedItemKeys.map((key, ci) => {
+                    const row = newRow(key);
+                    items.forEach(item => { row[item.label] += item.nums[ci]; });
+                    return row;
+                })
+                : items.map(item => {
+                    const row = newRow(item.label);
+                    cols.forEach((c, ci) => { row[c] = item.nums[ci]; });
+                    return row;
+                });
+            return { ...f, data };
+        });
+
+        state.orderedItemKeys.forEach(k => state.summaryData.set(k, { [keyName]: k, ...Object.fromEntries(cols.map(c => [c, 0])) }));
+        state.allFileData.forEach(f => f.data.forEach(r => {
+            const sum = state.summaryData.get(r[keyName]);
+            cols.forEach(c => { sum[c] += r[c]; });
+        }));
 
         renderOutput();
         const warningParts = [];
+        if (unparsed.length) warningParts.push(`${unparsed.length} 個儲存格有內容但無法解析成數字，已當成 0，合計可能少算：${esc(unparsed.slice(0, 20).join('、'))}`
+            + (unparsed.length > 20 ? `…等，另有 ${unparsed.length - 20} 格` : ''));
+        if (duplicated.size) warningParts.push(`下列項目在同一檔案中出現多次，數值已相加，請確認是否應分開：${esc([...duplicated].join('、'))}`);
         if (excluded.length) warningParts.push(`${excluded.length} 個檔案沒有可讀取的工作表，已忽略：${esc(excluded.join('、'))}`);
-        const decimalFiles = Lib.findDecimalFiles(state.allFileData, [keyName, '主管別', '業別']);
+        const decimalFiles = Lib.findDecimalFiles(state.allFileData, [keyName, ...state.metaColumns]);
         if (decimalFiles.length) warningParts.push(`${decimalFiles.length} 個檔案的數字帶小數，合計也會出現小數；常見原因是單位不一致（千元與元混用），請用「檔案查詢」確認：`
             + esc(decimalFiles.map(d => `${d.fileName}（${d.count} 格，例如 ${d.sample.toLocaleString()}）`).join('、')));
         if (emptyResults.length) warningParts.push(`${emptyResults.length} 個檔案在指定範圍內沒有任何資料列（請確認版面或範圍是否相同）：${esc(emptyResults.join('、'))}`);
@@ -791,10 +884,11 @@ async function processData() {
     }
 }
 
-/** 總表：第一列為真正的合計列（舊版把第一筆項目當成合計列上色）。 */
+/** 總表。科目表含父子科目，直接加總會重複計算，因此合計列由使用者勾選才產生（否則為 null）。 */
 function buildSummaryRows() {
     const cols = state.exportValueColumns;
     const rows = state.orderedItemKeys.map(k => state.summaryData.get(k));
+    if (!els.showTotal.checked) return { rows, total: null };
     const total = { [state.exportKeyName]: '合計' };
     cols.forEach(c => {
         const hasNumber = rows.some(r => typeof r[c] === 'number');
@@ -803,11 +897,16 @@ function buildSummaryRows() {
     return { rows, total };
 }
 
-function renderOutput() {
+function renderSummary() {
     const cols = [state.exportKeyName, ...state.exportValueColumns];
-    const { total } = buildSummaryRows();
-    const sumData = state.orderedItemKeys.map(k => state.summaryData.get(k));
-    document.getElementById('summary-view').innerHTML = `<h3>總表</h3>` + generateHtmlTable(sumData, cols, true, total);
+    const { rows, total } = buildSummaryRows();
+    document.getElementById('summary-view').innerHTML = `<h3>總表</h3>` + generateHtmlTable(rows, cols, true, total);
+}
+
+function renderOutput() {
+    renderSummary();
+    els.fileDetailTable.innerHTML = '';
+    document.getElementById('item-detail-table').innerHTML = '';
 
     els.fileDropdown.innerHTML = '<option value="">請選擇檔案</option>' +
         state.allFileData.map((f, i) => `<option value="${i}">${esc(f.sourceName)}</option>`).join('');
@@ -836,20 +935,22 @@ function renderFileDetailView() {
     const idx = parseInt(els.fileDropdown.value, 10);
     const f = state.allFileData[idx];
     if (f) els.fileDetailTable.innerHTML = `<h3>${esc(f.sourceName)}</h3>` +
-        generateHtmlTable(f.data, [state.exportKeyName, '主管別', '業別', ...state.exportValueColumns], true);
+        generateHtmlTable(f.data, [state.exportKeyName, ...state.metaColumns, ...state.exportValueColumns], true);
 }
 
 function renderItemDetailView() {
     const k = els.itemDropdown.value;
     if (!k) return;
+    const [metaA, metaB] = state.metaColumns;
+    const srcCol = uniqueLabel('來源', [metaA, metaB, state.exportKeyName, ...state.exportValueColumns]);
     const d = state.allFileData.map(f => ({
-        '來源': f.sourceName, '主管別': f.fundInfo?.['主管別'] || '-', '業別': f.fundInfo?.['業別'] || '-',
-        ...state.exportValueColumns.reduce((acc, c) => ({ ...acc, [c]: f.data.find(r => r[state.exportKeyName] === k)?.[c] || 0 }), {})
+        [srcCol]: f.sourceName, [metaA]: f.fundInfo?.['主管別'] || '-', [metaB]: f.fundInfo?.['業別'] || '-',
+        ...state.exportValueColumns.reduce((acc, c) => ({ ...acc, [c]: f.data.reduce((s, r) => s + (r[state.exportKeyName] === k ? r[c] : 0), 0) }), {})
     }));
     const sum = state.summaryData.get(k);
-    d.unshift({ '來源': '合計', '主管別': '', '業別': '', ...sum });
+    d.unshift({ [srcCol]: '合計', [metaA]: '', [metaB]: '', ...sum });
     document.getElementById('item-detail-table').innerHTML = `<h3>項目：${esc(k)}</h3>` +
-        generateHtmlTable(d, ['來源', '主管別', '業別', ...state.exportValueColumns], true);
+        generateHtmlTable(d, [srcCol, metaA, metaB, ...state.exportValueColumns], true);
 }
 
 function triggerDownload(blob, name) {
@@ -865,9 +966,10 @@ function triggerDownload(blob, name) {
 function exportReport(type) {
     if (!state.summaryData.size) return setStatus('尚無可匯出的資料。', 'warning');
     const { rows, total } = buildSummaryRows();
-    const data = [total, ...rows];
+    const data = total ? [total, ...rows] : rows;
     const headers = [state.exportKeyName, ...state.exportValueColumns];
-    const stamp = new Date().toISOString().slice(0, 10);
+    const now = new Date();   // 用本地日期；toISOString 是 UTC，台灣早上 8 點前會變成前一天
+    const stamp = [now.getFullYear(), now.getMonth() + 1, now.getDate()].map(n => String(n).padStart(2, '0')).join('-');
 
     try {
         if (type === 'json') {
